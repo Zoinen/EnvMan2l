@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cerrno>
+#include <cctype>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -154,6 +155,68 @@ static void ApplyVar(const std::string &s)
         setenv(name.c_str(), value.c_str(), 1);
 }
 
+static bool IsValidEnvName(const std::string &name)
+{
+    if (name.empty()) return false;
+    unsigned char first = (unsigned char)name[0];
+    if (!(std::isalpha(first) || name[0] == '_')) return false;
+    for (char ch : name) {
+        unsigned char c = (unsigned char)ch;
+        if (!(std::isalnum(c) || ch == '_')) return false;
+    }
+    return true;
+}
+
+static std::string VarName(const std::string &s)
+{
+    auto eq = s.find('=');
+    if (eq == std::string::npos || eq == 0) return std::string();
+    std::string name = s.substr(0, eq);
+    return IsValidEnvName(name) ? name : std::string();
+}
+
+static std::string ShellQuote(const std::string &s)
+{
+    std::string out("'");
+    for (char ch : s) {
+        if (ch == '\'')
+            out += "'\\''";
+        else
+            out += ch;
+    }
+    out += "'";
+    return out;
+}
+
+static bool IsPosixShell()
+{
+    const char *shell = getenv("SHELL");
+    if (!shell || !*shell) return true;
+    const char *base = strrchr(shell, '/');
+    std::string name = base ? base + 1 : shell;
+    return name != "fish" && name != "csh" && name != "tcsh";
+}
+
+static bool CmdLineIsEmpty()
+{
+    char cmd[1024] = {};
+    if (!g_info.Control) return true;
+    if (!g_info.Control(INVALID_HANDLE_VALUE, FCTL_GETCMDLINE, cmd))
+        return true;
+    return cmd[0] == '\0';
+}
+
+static void RunCmdLine(const std::string &cmd)
+{
+    if (!g_info.Control || !g_info.AdvControl || cmd.empty()) return;
+    g_info.Control(INVALID_HANDLE_VALUE, FCTL_SETCMDLINE, (void *)cmd.c_str());
+    DWORD seq[] = { KEY_ENTER };
+    KeySequence ks = {};
+    ks.Count = 1;
+    ks.Sequence = seq;
+    g_info.AdvControl(g_info.ModuleNumber, ACTL_POSTKEYSEQUENCE, &ks);
+}
+
 // Expand %VAR% references (same syntax as the original Windows plugin).
 static std::string ExpandVars(const std::string &s)
 {
@@ -204,6 +267,39 @@ static void Update(const std::vector<Entry> &entries)
     }
 }
 
+static void SyncCurrentShell(const std::vector<Entry> &entries)
+{
+    if (!IsPosixShell() || !CmdLineIsEmpty()) return;
+
+    std::vector<std::string> names;
+    for (const auto &e : entries) {
+        for (const auto &v : e.vars) {
+            std::string name = VarName(v);
+            if (!name.empty() && std::find(names.begin(), names.end(), name) == names.end())
+                names.push_back(name);
+        }
+    }
+
+    std::string cmd;
+    for (const auto &name : names) {
+        if (!cmd.empty()) cmd += "; ";
+        const char *value = getenv(name.c_str());
+        if (value)
+            cmd += "export " + name + "=" + ShellQuote(value);
+        else
+            cmd += "unset " + name;
+    }
+
+    RunCmdLine(cmd);
+}
+
+static void ApplyEntries(const std::vector<Entry> &entries, bool sync_shell = true)
+{
+    Update(entries);
+    if (sync_shell)
+        SyncCurrentShell(entries);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // FAR UI helpers
 // ─────────────────────────────────────────────────────────────────────────────
@@ -216,11 +312,21 @@ static void ShowMsg(const char *title, const char *text, bool warning = false)
                    nullptr, lines, 2, 1);
 }
 
+static void SetItemText(FarDialogItem &item, const char *text)
+{
+    snprintf(item.Data, sizeof(item.Data), "%s", text ? text : "");
+}
+
+static void SetItemText(FarDialogItem &item, const std::string &text)
+{
+    SetItemText(item, text.c_str());
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Entry editor dialog
 // ─────────────────────────────────────────────────────────────────────────────
 
-static const int MAX_VARS = 20;
+static const int MAX_VARS = 15;
 
 static bool EditEntry(Entry &entry, const char *caption)
 {
@@ -240,19 +346,19 @@ static bool EditEntry(Entry &entry, const char *caption)
     // Box
     it[idx].Type=DI_DOUBLEBOX; it[idx].X1=1; it[idx].Y1=row;
     it[idx].X2=W-2; it[idx].Y2=H-2;
-    strncpy(it[idx].Data, caption, 511); idx++;
+    SetItemText(it[idx], caption); idx++;
 
     row++;
     // "Name:" label
     it[idx].Type=DI_TEXT; it[idx].X1=3; it[idx].Y1=row;
     it[idx].X2=8; it[idx].Y2=row;
-    strncpy(it[idx].Data, "Name:", 511); idx++;
+    SetItemText(it[idx], "Name:"); idx++;
 
     // Name edit
     int iName = idx;
     it[idx].Type=DI_EDIT; it[idx].X1=9; it[idx].Y1=row;
     it[idx].X2=W-16; it[idx].Y2=row;
-    strncpy(it[idx].Data, entry.name.c_str(), 511);
+    SetItemText(it[idx], entry.name);
     if (entry.name.empty()) it[idx].Focus=1;
     idx++;
 
@@ -261,13 +367,13 @@ static bool EditEntry(Entry &entry, const char *caption)
     it[idx].Type=DI_CHECKBOX; it[idx].X1=W-14; it[idx].Y1=row;
     it[idx].X2=W-4; it[idx].Y2=row;
     it[idx].Selected = entry.enabled ? 1 : 0;
-    strncpy(it[idx].Data, "Enabled", 511); idx++;
+    SetItemText(it[idx], "Enabled"); idx++;
 
     // Separator
     row++;
-    it[idx].Type=DI_TEXT; it[idx].X1=1; it[idx].Y1=row;
-    it[idx].X2=W-2; it[idx].Y2=row;
-    it[idx].Flags=DIF_SEPARATOR; idx++;
+    it[idx].Type=DI_TEXT; it[idx].X1=3; it[idx].Y1=row;
+    it[idx].X2=0; it[idx].Y2=row;
+    it[idx].Flags=DIF_BOXCOLOR | DIF_SEPARATOR; idx++;
 
     // Variable rows
     row++;
@@ -277,17 +383,16 @@ static bool EditEntry(Entry &entry, const char *caption)
         iVars.push_back(vi);
         it[idx].Type=DI_EDIT; it[idx].X1=3; it[idx].Y1=row;
         it[idx].X2=W-4; it[idx].Y2=row;
-        it[idx].Flags=DIF_EDITOR;
         if (i < (int)entry.vars.size())
-            strncpy(it[idx].Data, entry.vars[i].c_str(), 511);
+            SetItemText(it[idx], entry.vars[i]);
         if (!entry.name.empty() && i == 0) it[idx].Focus=1;
         idx++;
     }
 
     // Separator
-    it[idx].Type=DI_TEXT; it[idx].X1=1; it[idx].Y1=row;
-    it[idx].X2=W-2; it[idx].Y2=row;
-    it[idx].Flags=DIF_SEPARATOR; idx++;
+    it[idx].Type=DI_TEXT; it[idx].X1=3; it[idx].Y1=row;
+    it[idx].X2=0; it[idx].Y2=row;
+    it[idx].Flags=DIF_BOXCOLOR | DIF_SEPARATOR; idx++;
 
     // Buttons
     row++;
@@ -295,12 +400,12 @@ static bool EditEntry(Entry &entry, const char *caption)
     it[idx].Type=DI_BUTTON; it[idx].X1=0; it[idx].Y1=row;
     it[idx].X2=0; it[idx].Y2=row;
     it[idx].Flags=DIF_CENTERGROUP; it[idx].DefaultButton=1;
-    strncpy(it[idx].Data, "OK", 511); idx++;
+    SetItemText(it[idx], "OK"); idx++;
 
     it[idx].Type=DI_BUTTON; it[idx].X1=0; it[idx].Y1=row;
     it[idx].X2=0; it[idx].Y2=row;
     it[idx].Flags=DIF_CENTERGROUP;
-    strncpy(it[idx].Data, "Cancel", 511); idx++;
+    SetItemText(it[idx], "Cancel"); idx++;
 
     int ret = g_info.Dialog(g_info.ModuleNumber, -1, -1, W, H,
                              nullptr, it.data(), NITEMS);
@@ -324,21 +429,23 @@ static void ShowEntryMenu()
 {
     // Break-key indices
     enum {
-        BK_INS=0, BK_DEL, BK_F4, BK_F5, BK_SPACE,
+        BK_INS=0, BK_NUMPAD0, BK_F7, BK_DEL, BK_F4, BK_F5, BK_SPACE,
         BK_PLUS, BK_MINUS, BK_CTRLUP, BK_CTRLDOWN, BK_F2
     };
 
     static const int break_keys[] = {
-        KEY_INS,
-        KEY_DEL,
-        KEY_F4,
-        KEY_F5,
-        KEY_SPACE,
-        KEY_ADD,
-        KEY_SUBTRACT,
-        (int)(KEY_CTRL | KEY_UP),
-        (int)(KEY_CTRL | KEY_DOWN),
-        KEY_F2,
+        VK_INSERT,
+        VK_NUMPAD0,
+        VK_F7,
+        VK_DELETE,
+        VK_F4,
+        VK_F5,
+        VK_SPACE,
+        VK_ADD,
+        VK_SUBTRACT,
+        (int)((PKF_CONTROL << 16) | VK_UP),
+        (int)((PKF_CONTROL << 16) | VK_DOWN),
+        VK_F2,
         0
     };
 
@@ -348,7 +455,12 @@ static void ShowEntryMenu()
         std::vector<Entry> entries = LoadEntries();
 
         // Build FAR menu items
-        std::vector<FarMenuItem> mi(entries.size());
+        std::vector<FarMenuItem> mi(entries.empty() ? 1 : entries.size());
+        if (entries.empty()) {
+            memset(&mi[0], 0, sizeof(mi[0]));
+            strncpy(mi[0].Text, "<empty - press Ins to add>", 127);
+            mi[0].Selected = 1;
+        }
         for (size_t i = 0; i < entries.size(); i++) {
             memset(&mi[i], 0, sizeof(mi[i]));
             if (entries[i].name == "-") {
@@ -366,7 +478,7 @@ static void ShowEntryMenu()
             -1, -1, 0,
             FMENU_WRAPMODE | FMENU_AUTOHIGHLIGHT,
             "Environment Manager",
-            "Ins=New  Del  F4=Edit  F5=Copy  Spc/+/-=Toggle  Ctrl\x18\x19=Move  F2=Apply",
+            "Ins/F7=New  Del  F4=Edit  F5=Copy  Spc/+/-=Toggle  Ctrl\x18\x19=Move  F2=Apply",
             nullptr,
             break_keys,
             &break_code,
@@ -376,7 +488,7 @@ static void ShowEntryMenu()
 
         // Esc with no break key → done
         if (sel == -1 && break_code == -1) {
-            Update(entries);
+            ApplyEntries(entries);
             break;
         }
 
@@ -388,7 +500,13 @@ static void ShowEntryMenu()
 
         if (break_code == -1) {
             // Enter pressed: toggle
-            if (sel >= 0 && sel < (int)entries.size() && entries[sel].name != "-") {
+            if (entries.empty() && sel == 0) {
+                Entry ne; ne.enabled = true;
+                if (EditEntry(ne, "New Entry")) {
+                    entries.push_back(ne);
+                    SaveEntries(entries);
+                }
+            } else if (sel >= 0 && sel < (int)entries.size() && entries[sel].name != "-") {
                 entries[sel].enabled = !entries[sel].enabled;
                 SaveEntries(entries);
             }
@@ -396,10 +514,13 @@ static void ShowEntryMenu()
         }
 
         switch (break_code) {
-        case BK_INS: {
+        case BK_INS:
+        case BK_NUMPAD0:
+        case BK_F7: {
             Entry ne; ne.enabled = true;
             if (EditEntry(ne, "New Entry")) {
                 int at = (sel >= 0) ? sel : (int)entries.size();
+                if (at > (int)entries.size()) at = (int)entries.size();
                 entries.insert(entries.begin() + at, ne);
                 SaveEntries(entries);
             }
@@ -476,7 +597,7 @@ static void ShowEntryMenu()
             }
             break;
         case BK_F2:
-            Update(entries);
+            ApplyEntries(entries);
             ShowMsg("Environment Manager", "Environment updated.");
             break;
         }
@@ -521,7 +642,7 @@ static void ProcessCommandLine(const char *cmdline)
         return;
     }
     SaveEntries(entries);
-    Update(entries);
+    ApplyEntries(entries);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

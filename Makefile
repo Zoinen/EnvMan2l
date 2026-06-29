@@ -19,7 +19,14 @@ CXXFLAGS = -std=c++14 -O2 -fPIC -Wall -Wextra \
            -I$(FAR2L)/far2l/far2sdk \
            -DWINPORT_DIRECT
 
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+LDFLAGS  = -bundle
+POST_LINK = codesign --force --sign - $@
+else
 LDFLAGS  = -shared -Wl,-soname,$(PLUGIN_OUT)
+POST_LINK = :
+endif
 
 SRCS = envman.cpp
 OBJS = $(SRCS:.cpp=.o)
@@ -30,6 +37,7 @@ all: $(PLUGIN_OUT)
 
 $(PLUGIN_OUT): $(OBJS)
 	$(CXX) $(LDFLAGS) $^ -o $@
+	$(POST_LINK)
 
 %.o: %.cpp
 	$(CXX) $(CXXFLAGS) -c $< -o $@
